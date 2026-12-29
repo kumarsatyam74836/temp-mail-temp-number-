@@ -1,0 +1,6 @@
+{
+  "name": "Temp Mail + Number",
+  "description": "Free Temporary Email & Phone Number for OTP — receive temporary emails and view public SMS OTP messages directly inside the app.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

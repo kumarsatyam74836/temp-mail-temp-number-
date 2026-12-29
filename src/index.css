@@ -1,0 +1,102 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light;
+  --bg-page: #ffffff;
+  --text-main: #1c1033;
+  --text-muted: #6d6390;
+  --lav-light: #f1eafd;
+  --lav-deep: #e7ddfb;
+  --border-soft: #e4dcf7;
+  --purple-main: #5b21b6;
+  --purple-light: #7c3aed;
+  --blue-mail: #1d8fe0;
+  --live-btn: #16a34a;
+  --live-dot: #22c55e;
+  --live-text: #15803d;
+  --live-bg: #dcfce7;
+  --live-card: #f0fdf4;
+  --slow-dot: #f59e0b;
+  --off-dot: #9ca3af;
+  --otp-bg: #fef3c7;
+  --otp-text: #92400e;
+  --danger-confirm: #c2410c;
+}
+
+* {
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: #ffffff;
+  color: #1c1033;
+  font-family: ui-rounded, "SF Pro Rounded", "Hiragino Maru Gothic ProN", "Nunito", "Quicksand", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+
+@keyframes tm-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.tm-shimmer {
+  background: linear-gradient(90deg, #f1eafd 25%, #e7ddfb 50%, #f1eafd 75%);
+  background-size: 200% 100%;
+  animation: tm-shimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes tm-slide-down {
+  0% {
+    opacity: 0;
+    transform: translateY(-24px) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.tm-banner-enter {
+  animation: tm-slide-down 0.28s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.tm-header-grad {
+  background: linear-gradient(135deg, #4c1d95, #5b21b6 55%, #7c3aed);
+  border-bottom-left-radius: 28px;
+  border-bottom-right-radius: 28px;
+}
+
+.tm-btn-grad {
+  background: linear-gradient(135deg, #5b21b6, #7c3aed);
+}
+
+.tm-nav-shadow {
+  box-shadow: 0 -6px 24px rgba(91, 33, 182, 0.08);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.pb-safe {
+  padding-bottom: max(0px, env(safe-area-inset-bottom));
+}
+
+.pt-safe {
+  padding-top: max(0px, env(safe-area-inset-top));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tm-shimmer,
+  .tm-banner-enter {
+    animation: none;
+  }
+}
