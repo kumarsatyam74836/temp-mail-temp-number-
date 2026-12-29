@@ -80,8 +80,8 @@ function isSourceBlocked(sourceKey: string): boolean {
 }
 
 function recordSourceFailure(sourceKey: string, statusCode?: number) {
-  if (statusCode === 403 || statusCode === 429 || statusCode === 503) {
-    cooldownUntil.set(sourceKey, Date.now() + 60_000);
+  if (statusCode === 403 || statusCode === 429) {
+    cooldownUntil.set(sourceKey, Date.now() + 20_000);
   }
 }
 
@@ -186,11 +186,13 @@ function schedulePersistStore() {
     persistTimer = null;
     try {
       fs.mkdirSync(CACHE_DIR, { recursive: true });
-      fs.writeFileSync(CACHE_FILE, JSON.stringify(store), 'utf8');
+      const tmpFile = `${CACHE_FILE}.tmp`;
+      fs.writeFileSync(tmpFile, JSON.stringify(store), 'utf8');
+      fs.renameSync(tmpFile, CACHE_FILE);
     } catch {
       // Non-fatal cache write error
     }
-  }, 2000);
+  }, 10_000);
 }
 
 loadStore();
@@ -980,7 +982,7 @@ async function runBackgroundSweep() {
         if (!needsMore) prioritySweepSlugs.delete(slug);
       }
 
-      await new Promise((r) => setTimeout(r, 80));
+      await new Promise((r) => setTimeout(r, 120));
     }
   } finally {
     sweepRunning = false;
@@ -994,9 +996,46 @@ function triggerBackgroundSweep(prioritySlug?: string) {
   }
 }
 
+let fullCatalogRunning = false;
+
+async function crawlFullCatalogInBatches(srcBSlugs: string[]) {
+  if (fullCatalogRunning) return;
+  fullCatalogRunning = true;
+  try {
+    const tasks: Array<() => Promise<PhoneNumberEntry[]>> = [
+      ...SRC_A_COUNTRY_SLUGS.map((s) => () => fetchSrcANumbersForSlug(s)),
+      ...srcBSlugs.map((s) => () => fetchSrcBNumbersForSlug(s, 2)),
+    ];
+
+    // Gentle batches of 6 prevent triggering upstream 429/503 on fresh cloud containers
+    for (let i = 0; i < tasks.length; i += 6) {
+      const slice = tasks.slice(i, i + 6);
+      const batchRes = await Promise.allSettled(slice.map((fn) => fn()));
+      let added = false;
+      for (const r of batchRes) {
+        if (r.status === 'fulfilled' && r.value.length > 0) {
+          addNumbersToStore(r.value);
+          added = true;
+        }
+      }
+      if (added) {
+        updateSnapshotFromStore(Date.now());
+        schedulePersistStore();
+        triggerBackgroundSweep();
+      }
+      if (i + 6 < tasks.length) {
+        await new Promise((r) => setTimeout(r, 150));
+      }
+    }
+    lastCountriesRefreshMs = Date.now();
+  } finally {
+    fullCatalogRunning = false;
+  }
+}
+
 async function refreshCatalogAndProbeTop(): Promise<CountrySummary[]> {
   return coalesce('catalog-refresh', async () => {
-    // Race & merge ALL pages of Source A + ALL Source B countries + recently received
+    // Stage 1 (fast discovery): get live numbers immediately so cold starts show real Live counts fast
     const [srcAHomeRes, srcBSlugsRes, srcBRecentRes] = await Promise.allSettled([
       fetchSrcAHomeNumbers(),
       fetchSrcBCountrySlugs(),
@@ -1015,19 +1054,7 @@ async function refreshCatalogAndProbeTop(): Promise<CountrySummary[]> {
       : store.countrySlugsB;
     const srcBSlugs = Array.from(new Set([...discoveredBSlugs, ...SRC_B_EXTRA_SLUGS]));
 
-    // Fetch ALL countries from BOTH sources (including India, Pakistan, Bangladesh, Poland, Vietnam, Brazil, Spain, Taiwan, Italy)
-    const listResults = await Promise.allSettled([
-      ...SRC_A_COUNTRY_SLUGS.map((s) => fetchSrcANumbersForSlug(s)),
-      ...srcBSlugs.map((s) => fetchSrcBNumbersForSlug(s, 2)),
-    ]);
-
-    for (const r of listResults) {
-      if (r.status === 'fulfilled' && r.value.length > 0) {
-        addNumbersToStore(r.value);
-      }
-    }
-
-    // Quickly probe an initial batch of unprobed numbers so first paint already shows real Live numbers
+    // If store is still nearly empty (e.g., first cold start), probe a fast batch of discovered numbers immediately
     const firstBatch: PhoneNumberEntry[] = [];
     for (const slug of Object.keys(store.numbersByCountry)) {
       const list = store.numbersByCountry[slug] ?? [];
@@ -1037,17 +1064,20 @@ async function refreshCatalogAndProbeTop(): Promise<CountrySummary[]> {
         }
       }
     }
-    const initSlice = firstBatch.slice(0, 20);
-    for (let i = 0; i < initSlice.length; i += 10) {
-      await Promise.allSettled(initSlice.slice(i, i + 10).map((t) => probeNumberTimestamp(t, 90_000)));
+    const initSlice = firstBatch.slice(0, 16);
+    if (initSlice.length > 0) {
+      for (let i = 0; i < initSlice.length; i += 8) {
+        await Promise.allSettled(initSlice.slice(i, i + 8).map((t) => probeNumberTimestamp(t, 90_000)));
+      }
     }
 
-    schedulePersistStore();
     const summaries = updateSnapshotFromStore(Date.now());
     lastCountriesRefreshMs = Date.now();
+    schedulePersistStore();
 
-    // Immediately kick off full background sweep for EVERY remaining unprobed number across all countries
+    // Immediately kick off Stage 2 full-country crawl + background inbox sweep without blocking response
     triggerBackgroundSweep();
+    crawlFullCatalogInBatches(srcBSlugs).catch(() => {});
     return summaries;
   });
 }
@@ -1464,7 +1494,7 @@ async function startServer() {
     if (!force && Object.keys(store.numbersByCountry).length > 0) {
       const countries = updateSnapshotFromStore(nowMs);
       const totalLive = countries.reduce((acc, c) => acc + c.liveCount, 0);
-      if (nowMs - lastCountriesRefreshMs >= 45_000) {
+      if (nowMs - lastCountriesRefreshMs >= 180_000) {
         refreshCatalogAndProbeTop().catch(() => {});
       } else {
         triggerBackgroundSweep();
@@ -1526,18 +1556,24 @@ async function startServer() {
   // Kick off non-blocking initial warmup so Number tab opens instantaneously
   refreshCatalogAndProbeTop().catch(() => {});
 
-  // Periodically refresh countries & top live numbers every 30s in background
+  // Periodically refresh full catalog every 3 minutes in background (sweep handles 90s live updates)
   setInterval(() => {
     refreshCatalogAndProbeTop().catch(() => {});
-  }, 30_000).unref();
+  }, 180_000).unref();
 
-  // SEO: robots.txt and dynamic sitemap.xml (uses request origin or APP_URL)
+  // SEO: robots.txt and dynamic sitemap.xml (prefers real public host in production, APP_URL on localhost)
+  const isLocalHost = (host: string) =>
+    /^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?$/i.test(host);
+
   const getBaseUrl = (req: Request): string => {
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+    const rawHost = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
+    if (rawHost && !isLocalHost(rawHost)) {
+      return `${proto}://${rawHost}`;
+    }
     const envUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
     if (envUrl && /^https?:\/\//i.test(envUrl)) return envUrl;
-    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
-    const host = String(req.headers['x-forwarded-host'] || req.get('host') || `localhost:${PORT}`).split(',')[0].trim();
-    return `${proto}://${host}`;
+    return `http://${rawHost || `localhost:${PORT}`}`;
   };
 
   const escapeXml = (s: string) =>
@@ -1593,6 +1629,10 @@ async function startServer() {
       : '';
     app.use(express.static(distDir, { index: false }));
     app.get('*', (req, res) => {
+      if (req.path.startsWith('/api/') || /\.[a-z0-9]{1,8}$/i.test(req.path)) {
+        res.status(404).type('text/plain').send('Not found');
+        return;
+      }
       const html = distIndexHtml || fs.readFileSync(path.join(distDir, 'index.html'), 'utf8');
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.send(injectRouteSeoHtml(html, req));
