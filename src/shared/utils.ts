@@ -872,6 +872,10 @@ export const COUNTRY_CATALOG: CountryMeta[] = [
   { slug: 'austria', name: 'Austria', shortName: 'Austria', dialCode: '+43', prefixDigits: '43', flag: '🇦🇹' },
   { slug: 'brazil', name: 'Brazil', shortName: 'Brazil', dialCode: '+55', prefixDigits: '55', flag: '🇧🇷' },
   { slug: 'australia', name: 'Australia', shortName: 'Australia', dialCode: '+61', prefixDigits: '61', flag: '🇦🇺' },
+  { slug: 'pakistan', name: 'Pakistan', shortName: 'Pakistan', dialCode: '+92', prefixDigits: '92', flag: '🇵🇰' },
+  { slug: 'bangladesh', name: 'Bangladesh', shortName: 'Bangladesh', dialCode: '+880', prefixDigits: '880', flag: '🇧🇩' },
+  { slug: 'vietnam', name: 'Vietnam', shortName: 'Vietnam', dialCode: '+84', prefixDigits: '84', flag: '🇻🇳' },
+  { slug: 'taiwan', name: 'Taiwan', shortName: 'Taiwan', dialCode: '+886', prefixDigits: '886', flag: '🇹🇼' },
 ];
 
 export const COUNTRY_BY_SLUG = new Map<string, CountryMeta>(

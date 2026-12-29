@@ -1,13 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { BlogView } from './components/BlogView';
 import { BottomNav } from './components/BottomNav';
 import { CountryNumbersView } from './components/CountryNumbersView';
 import { DualClock } from './components/DualClock';
 import { Header } from './components/Header';
+import { HomeInfoSection } from './components/HomeInfoSection';
+import { InfoPagesView, type InfoPageKind } from './components/InfoPagesView';
 import { MailView } from './components/MailView';
 import { NumberCountriesView } from './components/NumberCountriesView';
 import { OtpBanner } from './components/OtpBanner';
 import { SettingsView } from './components/SettingsView';
+import { SiteFooter } from './components/SiteFooter';
 import { SmsInboxView } from './components/SmsInboxView';
+import { getSeoForPath } from './content/seo';
 import {
   apiFetchCountries,
   apiFetchCountryNumbers,
@@ -52,10 +57,49 @@ function readHashMail(): string {
   }
 }
 
+function normalizePathname(p: string): string {
+  const clean = (p || '/').replace(/\/+$/, '');
+  return clean || '/';
+}
+
+const INFO_PAGE_PATHS = new Set<InfoPageKind>([
+  'about',
+  'contact',
+  'privacy-policy',
+  'terms',
+  'disclaimer',
+]);
+
+function applyPageSeo(pathname: string) {
+  try {
+    const seo = getSeoForPath(pathname);
+    document.title = seo.title;
+    const setMeta = (selector: string, attr: string, value: string) => {
+      const el = document.querySelector(selector);
+      if (el) el.setAttribute(attr, value);
+    };
+    setMeta('meta[name="description"]', 'content', seo.description);
+    setMeta('meta[property="og:title"]', 'content', seo.title);
+    setMeta('meta[property="og:description"]', 'content', seo.description);
+    setMeta('meta[name="twitter:title"]', 'content', seo.title);
+    setMeta('meta[name="twitter:description"]', 'content', seo.description);
+    let canonical = document.querySelector('link[rel="canonical"]');
+    if (!canonical) {
+      canonical = document.createElement('link');
+      canonical.setAttribute('rel', 'canonical');
+      document.head.appendChild(canonical);
+    }
+    canonical.setAttribute('href', `${window.location.origin}${seo.path}`);
+  } catch {
+    // ignore DOM metadata errors
+  }
+}
+
 function writeHashMail(address: string | null) {
   try {
+    if (normalizePathname(window.location.pathname) !== '/') return;
     if (address) {
-      window.history.replaceState(null, '', `#mail=${encodeURIComponent(address)}`);
+      window.history.replaceState(null, '', `/#mail=${encodeURIComponent(address)}`);
     } else if (window.location.hash.includes('mail=')) {
       window.history.replaceState(null, '', window.location.pathname + window.location.search);
     }
@@ -65,11 +109,46 @@ function writeHashMail(address: string | null) {
 }
 
 export default function App() {
-  // Navigation state — opens directly to Mail screen (no Home screen)
+  // Route state for Home (/), mandatory pages, and /blog
+  const [currentPath, setCurrentPath] = useState<string>(() =>
+    normalizePathname(typeof window !== 'undefined' ? window.location.pathname : '/'),
+  );
+
+  // Navigation state — opens directly to Mail screen on /
   const [activeTab, setActiveTab] = useState<ActiveTab>('mail');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsScreen, setSettingsScreen] = useState<SettingsScreen>('menu');
   const [numberScreen, setNumberScreen] = useState<NumberScreen>('countries');
+
+  const navigatePath = useCallback((nextPath: string) => {
+    const clean = normalizePathname(nextPath);
+    try {
+      if (normalizePathname(window.location.pathname) !== clean) {
+        window.history.pushState(null, '', clean);
+      }
+    } catch {
+      // ignore history errors
+    }
+    setCurrentPath(clean);
+    setSettingsOpen(false);
+    if (clean === '/') {
+      setActiveTab('mail');
+    }
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, []);
+
+  useEffect(() => {
+    const onPop = () => {
+      setCurrentPath(normalizePathname(window.location.pathname));
+      setSettingsOpen(false);
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  useEffect(() => {
+    applyPageSeo(currentPath);
+  }, [currentPath]);
 
   // Session-only language & history (clears when app closes)
   const [language, setLanguage] = useState<LanguageMode>('hinglish');
@@ -655,8 +734,19 @@ export default function App() {
     }
   };
 
+  const pathKey = currentPath.startsWith('/') ? currentPath.slice(1) : currentPath;
+  const activeInfoPage: InfoPageKind | null = INFO_PAGE_PATHS.has(pathKey as InfoPageKind)
+    ? (pathKey as InfoPageKind)
+    : null;
+  const isBlogIndex = currentPath === '/blog';
+  const blogSlug = currentPath.startsWith('/blog/')
+    ? currentPath.slice('/blog/'.length)
+    : null;
+  const isStandalonePage = Boolean(activeInfoPage || isBlogIndex || blogSlug);
+
   // Header configuration
   const isSubHeader =
+    isStandalonePage ||
     settingsOpen ||
     (activeTab === 'number' && numberScreen !== 'countries');
 
@@ -664,7 +754,10 @@ export default function App() {
   let headerFlag: string | undefined;
   let onHeaderBack: (() => void) | undefined;
 
-  if (settingsOpen) {
+  if (isStandalonePage) {
+    headerTitle = 'Temp Mail + Number';
+    onHeaderBack = () => navigatePath('/');
+  } else if (settingsOpen) {
     headerTitle =
       settingsScreen === 'menu'
         ? labels.settings
@@ -704,7 +797,7 @@ export default function App() {
         title={headerTitle}
         flag={headerFlag}
         onBack={onHeaderBack}
-        showGear={!settingsOpen}
+        showGear={!settingsOpen && !isStandalonePage}
         onOpenSettings={() => {
           setSettingsOpen(true);
           setSettingsScreen('menu');
@@ -712,7 +805,11 @@ export default function App() {
       />
 
       <main className="mx-auto max-w-[672px] px-4 pb-28 pt-4">
-        {settingsOpen ? (
+        {activeInfoPage ? (
+          <InfoPagesView page={activeInfoPage} onNavigate={navigatePath} />
+        ) : isBlogIndex || blogSlug ? (
+          <BlogView slug={blogSlug} onNavigate={navigatePath} />
+        ) : settingsOpen ? (
           <SettingsView
             screen={settingsScreen}
             language={language}
@@ -752,6 +849,7 @@ export default function App() {
               onHideMail={handleHideMail}
               labels={labels}
             />
+            <HomeInfoSection onNavigate={navigatePath} />
           </div>
         ) : numberScreen === 'countries' ? (
           <NumberCountriesView
@@ -794,12 +892,17 @@ export default function App() {
             onNextLiveNumber={handleNextLiveNumber}
           />
         ) : null}
+
+        <SiteFooter currentPath={currentPath} onNavigate={navigatePath} />
       </main>
 
       <BottomNav
         activeTab={activeTab}
         labels={labels}
         onSelect={(tab) => {
+          if (currentPath !== '/') {
+            navigatePath('/');
+          }
           setSettingsOpen(false);
           setActiveTab(tab);
           if (tab === 'number') {

@@ -4,6 +4,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import express, { type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
+import { getAllSitemapPaths, getSeoForPath } from './src/content/seo';
 import {
   COUNTRY_BY_SLUG,
   COUNTRY_CATALOG,
@@ -58,6 +59,17 @@ const SRC_A_COUNTRY_SLUGS = [
 ];
 
 const SRC_B_EXCLUDED_SLUGS = new Set(['recently-added', 'recently-received', 'hidden']);
+const SRC_B_EXTRA_SLUGS = [
+  'india',
+  'pakistan',
+  'bangladesh',
+  'poland',
+  'vietnam',
+  'brazil',
+  'spain',
+  'taiwan',
+  'italy',
+];
 
 // Circuit breakers: source key -> unblock timestamp (ms)
 const cooldownUntil = new Map<string, number>();
@@ -860,11 +872,15 @@ function buildCountrySummariesFromStore(nowMs = Date.now()): CountrySummary[] {
   return sortCountriesByLive(summaries);
 }
 
+const probeAttemptAt = new Map<string, number>();
+
 async function probeNumberTimestamp(entry: PhoneNumberEntry, maxAgeMs = 90_000): Promise<number | null> {
+  const now = Date.now();
   const cached = store.inboxCache[entry.number];
-  if (cached && Date.now() - cached.fetchedAtMs < maxAgeMs) {
+  if (cached && now - cached.fetchedAtMs < maxAgeMs) {
     return cached.messages[0]?.dateMs ?? null;
   }
+  probeAttemptAt.set(entry.number, now);
   let msgs: SmsMessage[] | null = null;
   if (entry.source === 'srcA') {
     msgs = await fetchSrcAInbox(entry.number);
@@ -897,9 +913,9 @@ async function runBackgroundSweep() {
     while (true) {
       const nowMs = Date.now();
       const unprobed: PhoneNumberEntry[] = [];
-      const stale: PhoneNumberEntry[] = [];
+      const staleHot: Array<{ item: PhoneNumberEntry; lastTry: number }> = [];
+      const staleCold: Array<{ item: PhoneNumberEntry; lastTry: number }> = [];
 
-      // Prioritize countries explicitly opened by users
       const orderedSlugs = [
         ...Array.from(prioritySweepSlugs),
         ...Object.keys(store.numbersByCountry).filter((s) => !prioritySweepSlugs.has(s)),
@@ -907,35 +923,64 @@ async function runBackgroundSweep() {
 
       for (const slug of orderedSlugs) {
         const list = store.numbersByCountry[slug] ?? [];
+        const isPriority = prioritySweepSlugs.has(slug);
         for (const item of list) {
           const cached = store.inboxCache[item.number];
+          const lastAttempt = probeAttemptAt.get(item.number) ?? 0;
           if (!cached) {
-            unprobed.push(item);
-          } else if (nowMs - cached.fetchedAtMs > 90_000) {
-            stale.push(item);
+            if (nowMs - lastAttempt > 90_000) {
+              unprobed.push(item);
+            }
+            continue;
+          }
+          const lastCheck = Math.max(cached.fetchedAtMs, lastAttempt);
+          const ageSinceCheck = nowMs - lastCheck;
+          // Refresh hot numbers (seen active within 12h or priority country) every 90s; older ones every 5m
+          const lastMsgAge = item.lastMessageAtMs ? nowMs - item.lastMessageAtMs : Infinity;
+          const isHot = isPriority || lastMsgAge < 12 * 3_600_000;
+          const refreshAfter = isHot ? 90_000 : 5 * 60_000;
+          if (ageSinceCheck > refreshAfter) {
+            if (isHot) staleHot.push({ item, lastTry: lastCheck });
+            else staleCold.push({ item, lastTry: lastCheck });
           }
         }
       }
 
-      const batch = unprobed.length > 0
-        ? unprobed.slice(0, 10)
-        : stale.slice(0, 8);
+      // True oldest-first rotation so the sweep never gets stuck on the first 8 numbers
+      staleHot.sort((a, b) => a.lastTry - b.lastTry);
+      staleCold.sort((a, b) => a.lastTry - b.lastTry);
+
+      // Interleave unprobed and stale hot numbers so neither starves the other
+      const batch: PhoneNumberEntry[] = [];
+      if (staleHot.length > 0 && unprobed.length > 0) {
+        batch.push(...unprobed.slice(0, 6));
+        batch.push(...staleHot.slice(0, 10 - batch.length).map((x) => x.item));
+      } else if (unprobed.length > 0) {
+        batch.push(...unprobed.slice(0, 12));
+      } else if (staleHot.length > 0) {
+        batch.push(...staleHot.slice(0, 12).map((x) => x.item));
+      } else if (staleCold.length > 0) {
+        batch.push(...staleCold.slice(0, 8).map((x) => x.item));
+      }
 
       if (batch.length === 0) break;
 
-      await Promise.allSettled(batch.map((t) => probeNumberTimestamp(t, 90_000)));
+      await Promise.allSettled(batch.map((t) => probeNumberTimestamp(t, 60_000)));
       updateSnapshotFromStore(Date.now());
       schedulePersistStore();
 
-      // Clear priority slugs that finished all unprobed checks
+      // Clear priority slugs once no unprobed or stale numbers remain for that country
       for (const slug of Array.from(prioritySweepSlugs)) {
         const list = store.numbersByCountry[slug] ?? [];
-        const stillUnprobed = list.some((n) => !store.inboxCache[n.number]);
-        if (!stillUnprobed) prioritySweepSlugs.delete(slug);
+        const needsMore = list.some((n) => {
+          const cached = store.inboxCache[n.number];
+          const lastCheck = Math.max(cached?.fetchedAtMs ?? 0, probeAttemptAt.get(n.number) ?? 0);
+          return !cached || Date.now() - lastCheck > 90_000;
+        });
+        if (!needsMore) prioritySweepSlugs.delete(slug);
       }
 
-      // Small polite pause between batches to avoid upstream throttling
-      await new Promise((r) => setTimeout(r, 120));
+      await new Promise((r) => setTimeout(r, 80));
     }
   } finally {
     sweepRunning = false;
@@ -965,11 +1010,12 @@ async function refreshCatalogAndProbeTop(): Promise<CountrySummary[]> {
       addNumbersToStore(srcBRecentRes.value);
     }
 
-    const srcBSlugs = srcBSlugsRes.status === 'fulfilled' && srcBSlugsRes.value.length > 0
+    const discoveredBSlugs = srcBSlugsRes.status === 'fulfilled' && srcBSlugsRes.value.length > 0
       ? srcBSlugsRes.value
       : store.countrySlugsB;
+    const srcBSlugs = Array.from(new Set([...discoveredBSlugs, ...SRC_B_EXTRA_SLUGS]));
 
-    // Fetch ALL countries from BOTH sources (no 12-country cutoff)
+    // Fetch ALL countries from BOTH sources (including India, Pakistan, Bangladesh, Poland, Vietnam, Brazil, Spain, Taiwan, Italy)
     const listResults = await Promise.allSettled([
       ...SRC_A_COUNTRY_SLUGS.map((s) => fetchSrcANumbersForSlug(s)),
       ...srcBSlugs.map((s) => fetchSrcBNumbersForSlug(s, 2)),
@@ -1474,6 +1520,7 @@ async function startServer() {
   // Build initial snapshot from persisted disk cache immediately so first load is instant
   if (Object.keys(store.numbersByCountry).length > 0) {
     updateSnapshotFromStore(Date.now());
+    triggerBackgroundSweep();
   }
 
   // Kick off non-blocking initial warmup so Number tab opens instantaneously
@@ -1484,18 +1531,91 @@ async function startServer() {
     refreshCatalogAndProbeTop().catch(() => {});
   }, 30_000).unref();
 
+  // SEO: robots.txt and dynamic sitemap.xml (uses request origin or APP_URL)
+  const getBaseUrl = (req: Request): string => {
+    const envUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    if (envUrl && /^https?:\/\//i.test(envUrl)) return envUrl;
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+    const host = String(req.headers['x-forwarded-host'] || req.get('host') || `localhost:${PORT}`).split(',')[0].trim();
+    return `${proto}://${host}`;
+  };
+
+  const escapeXml = (s: string) =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+  const escapeHtml = (s: string) =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+  const injectRouteSeoHtml = (html: string, req: Request): string => {
+    const seo = getSeoForPath(req.path);
+    const canonicalUrl = `${getBaseUrl(req)}${seo.path}`;
+    const t = escapeHtml(seo.title);
+    const d = escapeHtml(seo.description);
+    let out = html
+      .replace(/<title>[\s\S]*?<\/title>/i, `<title>${t}</title>`)
+      .replace(/<meta\s+name="description"\s+content="[^"]*"\s*\/?>/i, `<meta name="description" content="${d}" />`)
+      .replace(/<meta\s+property="og:title"\s+content="[^"]*"\s*\/?>/i, `<meta property="og:title" content="${t}" />`)
+      .replace(/<meta\s+property="og:description"\s+content="[^"]*"\s*\/?>/i, `<meta property="og:description" content="${d}" />`)
+      .replace(/<meta\s+name="twitter:title"\s+content="[^"]*"\s*\/?>/i, `<meta name="twitter:title" content="${t}" />`)
+      .replace(/<meta\s+name="twitter:description"\s+content="[^"]*"\s*\/?>/i, `<meta name="twitter:description" content="${d}" />`);
+    if (out.includes('rel="canonical"')) {
+      out = out.replace(/<link\s+rel="canonical"\s+href="[^"]*"\s*\/?>/i, `<link rel="canonical" href="${escapeHtml(canonicalUrl)}" />`);
+    } else {
+      out = out.replace('</head>', `    <link rel="canonical" href="${escapeHtml(canonicalUrl)}" />\n  </head>`);
+    }
+    return out;
+  };
+
+  app.get('/robots.txt', (req, res) => {
+    const baseUrl = getBaseUrl(req);
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.send(`User-agent: *\nAllow: /\nDisallow: /api/\n\nSitemap: ${baseUrl}/sitemap.xml\n`);
+  });
+
+  app.get('/sitemap.xml', (req, res) => {
+    const baseUrl = getBaseUrl(req);
+    const today = new Date().toISOString().slice(0, 10);
+    const urls = getAllSitemapPaths()
+      .map((p) => {
+        const loc = escapeXml(`${baseUrl}${p}`);
+        const priority = p === '/' ? '1.0' : p === '/blog' ? '0.8' : p.startsWith('/blog/') ? '0.7' : '0.6';
+        return `  <url>\n    <loc>${loc}</loc>\n    <lastmod>${today}</lastmod>\n    <priority>${priority}</priority>\n  </url>`;
+      })
+      .join('\n');
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.send(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`);
+  });
+
   if (IS_PROD) {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    const distIndexHtml = fs.existsSync(path.join(distDir, 'index.html'))
+      ? fs.readFileSync(path.join(distDir, 'index.html'), 'utf8')
+      : '';
+    app.use(express.static(distDir, { index: false }));
+    app.get('*', (req, res) => {
+      const html = distIndexHtml || fs.readFileSync(path.join(distDir, 'index.html'), 'utf8');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.send(injectRouteSeoHtml(html, req));
     });
   } else {
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false },
-      appType: 'spa',
+      appType: 'custom',
     });
     app.use(vite.middlewares);
+    app.get('*', async (req, res, next) => {
+      if (req.path.startsWith('/api/') || /\.[a-z0-9]{1,8}$/i.test(req.path)) {
+        return next();
+      }
+      try {
+        const rawHtml = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf8');
+        const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.send(injectRouteSeoHtml(transformed, req));
+      } catch (err) {
+        next(err);
+      }
+    });
   }
 
   app.listen(PORT, '0.0.0.0', () => {
