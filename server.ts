@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import express, { type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import {
@@ -177,7 +178,7 @@ function schedulePersistStore() {
     } catch {
       // Non-fatal cache write error
     }
-  }, 400);
+  }, 2000);
 }
 
 loadStore();
@@ -1005,38 +1006,89 @@ async function refreshCatalogAndProbeTop(): Promise<CountrySummary[]> {
   });
 }
 
+function buildCountryResponseFromStore(
+  normSlug: string,
+  meta: { name: string; shortName: string; dialCode: string; flag: string } | undefined,
+  fetchedAtMs: number,
+  nowMs = Date.now(),
+): CountryNumbersResponse {
+  const nums = store.numbersByCountry[normSlug] ?? [];
+  let checkedCount = 0;
+  for (const n of nums) {
+    const cached = store.inboxCache[n.number];
+    if (cached) checkedCount += 1;
+    const latest = Math.max(n.lastMessageAtMs ?? 0, cached?.messages[0]?.dateMs ?? 0) || null;
+    n.lastMessageAtMs = latest;
+    n.status = getNumberStatus(latest, nowMs);
+  }
+  nums.sort((a, b) => {
+    const aLive = a.status === 'live' ? 1 : 0;
+    const bLive = b.status === 'live' ? 1 : 0;
+    if (aLive !== bLive) return bLive - aLive;
+    const tDiff = (b.lastMessageAtMs ?? 0) - (a.lastMessageAtMs ?? 0);
+    if (tDiff !== 0) return tDiff;
+    return a.number.localeCompare(b.number);
+  });
+  store.numbersByCountry[normSlug] = nums;
+  const summaries = updateSnapshotFromStore(nowMs);
+  const summary = summaries.find((s) => s.slug === normSlug) ?? {
+    slug: normSlug,
+    name: meta?.name ?? normSlug,
+    shortName: meta?.shortName ?? normSlug,
+    dialCode: meta?.dialCode ?? '',
+    flag: meta?.flag ?? '🌍',
+    totalCount: nums.length,
+    liveCount: nums.filter((n) => n.status === 'live').length,
+    slowCount: nums.filter((n) => n.status === 'slow').length,
+    lastMessageAtMs: nums[0]?.lastMessageAtMs ?? null,
+    checkedCount,
+    checking: checkedCount < nums.length,
+  };
+  return {
+    country: summary,
+    numbers: nums,
+    liveCount: summary.liveCount,
+    inactiveCount: Math.max(0, nums.length - summary.liveCount),
+    fetchedAtMs,
+    stale: false,
+    checking: checkedCount < nums.length,
+    checkedCount,
+    totalCount: nums.length,
+  };
+}
+
+function refreshCountryInBackground(normSlug: string) {
+  coalesce(`country-bg:${normSlug}`, async () => {
+    const [aRes, bRes] = await Promise.allSettled([
+      fetchSrcANumbersForSlug(normSlug),
+      fetchSrcBNumbersForSlug(normSlug, 2),
+    ]);
+    const combined: PhoneNumberEntry[] = [];
+    if (aRes.status === 'fulfilled') combined.push(...aRes.value);
+    if (bRes.status === 'fulfilled') combined.push(...bRes.value);
+    if (combined.length > 0) addNumbersToStore(combined);
+    countryFetchedAt.set(normSlug, Date.now());
+    updateSnapshotFromStore(Date.now());
+    schedulePersistStore();
+    triggerBackgroundSweep(normSlug);
+  }).catch(() => {});
+}
+
 async function fetchCountryNumbers(slug: string, force = false): Promise<CountryNumbersResponse> {
   const normSlug = normalizeCountrySlug(slug);
   const meta = COUNTRY_BY_SLUG.get(normSlug) ?? COUNTRY_CATALOG.find((c) => c.slug === normSlug);
   const lastFetched = countryFetchedAt.get(normSlug) ?? 0;
   const cachedNums = store.numbersByCountry[normSlug] ?? [];
 
-  if (!force && cachedNums.length > 0 && Date.now() - lastFetched < 2000) {
-    const summaries = updateSnapshotFromStore();
-    const summary = summaries.find((s) => s.slug === normSlug) ?? {
-      slug: normSlug,
-      name: meta?.name ?? normSlug,
-      shortName: meta?.shortName ?? normSlug,
-      dialCode: meta?.dialCode ?? '',
-      flag: meta?.flag ?? '🌍',
-      totalCount: cachedNums.length,
-      liveCount: cachedNums.filter((n) => n.status === 'live').length,
-      slowCount: cachedNums.filter((n) => n.status === 'slow').length,
-      lastMessageAtMs: cachedNums[0]?.lastMessageAtMs ?? null,
-      checkedCount: cachedNums.filter((n) => Boolean(store.inboxCache[n.number])).length,
-    };
-    const checkedCount = cachedNums.filter((n) => Boolean(store.inboxCache[n.number])).length;
-    return {
-      country: summary,
-      numbers: cachedNums,
-      liveCount: summary.liveCount,
-      inactiveCount: Math.max(0, cachedNums.length - summary.liveCount),
-      fetchedAtMs: lastFetched,
-      stale: false,
-      checking: checkedCount < cachedNums.length,
-      checkedCount,
-      totalCount: cachedNums.length,
-    };
+  // Stale-while-revalidate: return cached country numbers immediately (~3ms), refresh in background
+  if (!force && cachedNums.length > 0) {
+    const nowMs = Date.now();
+    if (nowMs - lastFetched > 30_000) {
+      refreshCountryInBackground(normSlug);
+    } else if (cachedNums.some((n) => !store.inboxCache[n.number])) {
+      triggerBackgroundSweep(normSlug);
+    }
+    return buildCountryResponseFromStore(normSlug, meta, lastFetched || nowMs, nowMs);
   }
 
   return coalesce(`country:${normSlug}`, async () => {
@@ -1055,17 +1107,15 @@ async function fetchCountryNumbers(slug: string, force = false): Promise<Country
 
     const nums = store.numbersByCountry[normSlug] ?? [];
 
-    // Probe unprobed/stale numbers immediately (up to 24 fast parallel probes)
+    // Probe up to 8 stale/unprobed numbers in parallel immediately; background sweep handles the rest
     const toProbe = nums.filter((n) => {
       const c = store.inboxCache[n.number];
       return force || !c || Date.now() - c.fetchedAtMs > 90_000;
     });
-    const immediate = toProbe.slice(0, 24);
-
-    const concurrency = 8;
-    for (let i = 0; i < immediate.length; i += concurrency) {
+    const immediate = toProbe.slice(0, 8);
+    if (immediate.length > 0) {
       await Promise.allSettled(
-        immediate.slice(i, i + concurrency).map((n) => probeNumberTimestamp(n, force ? 0 : 90_000)),
+        immediate.map((n) => probeNumberTimestamp(n, force ? 0 : 90_000)),
       );
     }
 
@@ -1230,9 +1280,32 @@ async function startServer() {
   app.use(express.json({ limit: '64kb' }));
 
   // Basic security headers (no X-Frame-Options because preview runs inside AI Studio iframe)
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
+
+    // Lightweight gzip compression for larger JSON API payloads (shrinks UK list ~10x on mobile)
+    const accept = String(req.headers['accept-encoding'] || '');
+    if (req.path.startsWith('/api/') && accept.includes('gzip')) {
+      const origJson = res.json.bind(res);
+      res.json = ((body: unknown) => {
+        const raw = JSON.stringify(body);
+        if (raw.length > 1024 && !res.headersSent) {
+          zlib.gzip(Buffer.from(raw), (err, compressed) => {
+            if (err || res.headersSent) {
+              origJson(body);
+              return;
+            }
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.setHeader('Content-Encoding', 'gzip');
+            res.setHeader('Vary', 'Accept-Encoding');
+            res.end(compressed);
+          });
+          return res;
+        }
+        return origJson(body);
+      }) as Response['json'];
+    }
     next();
   });
 
@@ -1341,11 +1414,15 @@ async function startServer() {
       });
     }
 
-    // If we have cached store data, serve immediately and trigger background sweep for unchecked numbers
-    if (!force && Object.keys(store.numbersByCountry).length > 0 && nowMs - lastCountriesRefreshMs < 60_000) {
+    // Always serve cached store data immediately (stale-while-revalidate) and refresh in background
+    if (!force && Object.keys(store.numbersByCountry).length > 0) {
       const countries = updateSnapshotFromStore(nowMs);
       const totalLive = countries.reduce((acc, c) => acc + c.liveCount, 0);
-      triggerBackgroundSweep();
+      if (nowMs - lastCountriesRefreshMs >= 45_000) {
+        refreshCatalogAndProbeTop().catch(() => {});
+      } else {
+        triggerBackgroundSweep();
+      }
       return res.json({ countries, totalLive, fetchedAtMs: nowMs, stale: false });
     }
 
@@ -1393,6 +1470,11 @@ async function startServer() {
   app.all('/api/*', (_req, res) => {
     res.status(404).json({ error: 'Not found' });
   });
+
+  // Build initial snapshot from persisted disk cache immediately so first load is instant
+  if (Object.keys(store.numbersByCountry).length > 0) {
+    updateSnapshotFromStore(Date.now());
+  }
 
   // Kick off non-blocking initial warmup so Number tab opens instantaneously
   refreshCatalogAndProbeTop().catch(() => {});

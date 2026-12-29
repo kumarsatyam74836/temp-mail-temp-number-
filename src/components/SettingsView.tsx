@@ -50,12 +50,6 @@ export function SettingsView({
           <p className="mt-1 text-[14px] font-semibold text-[#6d6390]">Version 1.0.0</p>
         </div>
 
-        <div className="rounded-[22px] border border-[#e4dcf7] bg-white p-5 text-center shadow-[0_4px_16px_rgba(91,33,182,0.06)]">
-          <p className="text-[16px] font-bold text-[#1c1033]">
-            Developer — Satyam Bihari Paswan
-          </p>
-        </div>
-
         <button
           type="button"
           onClick={() => onNavigate('menu')}

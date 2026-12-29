@@ -181,6 +181,10 @@ export default function App() {
     });
   }, []);
 
+  const handleBannerDismiss = useCallback(() => {
+    setBannerQueue((prev) => prev.slice(1));
+  }, []);
+
   // Ask notification permission once on boot (graceful if browser blocks auto-prompt)
   useEffect(() => {
     if (askedNotifRef.current) return;
@@ -362,8 +366,11 @@ export default function App() {
   const visibleMails = mails.filter((m) => !hiddenMailIds.has(m.id));
 
   // ---------- Countries & Numbers fetch + 30s auto-refresh ----------
+  const countryNumbersRef = useRef<Record<string, PhoneNumberEntry[]>>({});
+  countryNumbersRef.current = countryNumbersMap;
+
   const loadCountries = useCallback(async (force = false) => {
-    setCountriesLoading((prev) => prev || true);
+    if (force) setCountriesLoading(true);
     try {
       const res = await apiFetchCountries(force);
       setCountries(res.countries);
@@ -374,6 +381,16 @@ export default function App() {
         if (!cur) return cur;
         return res.countries.find((c) => c.slug === cur.slug) ?? cur;
       });
+      // Silently warm top 3 countries so tapping them opens instantaneously from memory
+      for (const top of res.countries.slice(0, 3)) {
+        if (!countryNumbersRef.current[top.slug]?.length) {
+          apiFetchCountryNumbers(top.slug, false)
+            .then((cRes) => {
+              setCountryNumbersMap((prev) => ({ ...prev, [top.slug]: cRes.numbers }));
+            })
+            .catch(() => {});
+        }
+      }
     } catch (err) {
       setCountriesError(err instanceof Error ? err.message : 'Country load nahi hui.');
     } finally {
@@ -535,13 +552,12 @@ export default function App() {
     setSmsLastAt(selectedNumber.lastMessageAtMs);
     pollSmsInbox(selectedNumber, false);
 
-    const intervalMs = smsStale ? 5000 : 3000;
     const id = window.setInterval(() => {
       pollSmsInbox(selectedNumber, false);
-    }, intervalMs);
+    }, 3000);
     return () => window.clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, numberScreen, selectedNumber?.number, smsStale]);
+  }, [activeTab, numberScreen, selectedNumber?.number]);
 
   const handleSelectNumber = (entry: PhoneNumberEntry) => {
     setSelectedNumber(entry);
@@ -678,7 +694,7 @@ export default function App() {
       {bannerQueue.length > 0 ? (
         <OtpBanner
           item={bannerQueue[0]}
-          onDismiss={() => setBannerQueue((prev) => prev.slice(1))}
+          onDismiss={handleBannerDismiss}
           onOpen={handleBannerOpen}
         />
       ) : null}

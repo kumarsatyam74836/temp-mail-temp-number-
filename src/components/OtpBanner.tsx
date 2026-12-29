@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 import type { BannerNotification } from '../types';
 import { copyToClipboard } from '../lib/sound';
@@ -11,12 +11,14 @@ interface OtpBannerProps {
 
 export function OtpBanner({ item, onDismiss, onOpen }: OtpBannerProps) {
   const [copied, setCopied] = useState(false);
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
 
   useEffect(() => {
     setCopied(false);
-    const timer = window.setTimeout(() => onDismiss(), 12_000);
+    const timer = window.setTimeout(() => onDismissRef.current(), 4_000);
     return () => window.clearTimeout(timer);
-  }, [item.id, onDismiss]);
+  }, [item.id]);
 
   const handleCopy = async (e: React.MouseEvent) => {
     e.stopPropagation();

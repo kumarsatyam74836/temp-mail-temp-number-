@@ -91,6 +91,13 @@ export function showSystemNotification(params: {
       params.onClick?.();
       n.close();
     };
+    window.setTimeout(() => {
+      try {
+        n.close();
+      } catch {
+        // ignore
+      }
+    }, 4_000);
   } catch {
     // Ignore notification restrictions in iframes
   }
